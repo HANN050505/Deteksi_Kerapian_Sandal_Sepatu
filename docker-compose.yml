@@ -1,0 +1,7 @@
+services:
+  citra-sandal:
+    build: .
+    container_name: deteksi-sandal-yolo
+    restart: unless-stopped
+    ports:
+      - "8064:8064"
