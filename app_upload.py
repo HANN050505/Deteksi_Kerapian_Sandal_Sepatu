@@ -42,17 +42,29 @@ except Exception:
 # Import modul inti terpusat
 from core import (
     MotionSettlementWatcher,
+    SerialCameraCapture,
     load_model as core_load_model,
     predict_ensemble as core_predict_ensemble,
+    draw_camera_hud,
     draw_detection_overlay,
+    is_serial_source,
+    list_serial_ports,
     FLOOR_ROI_TOP_RATIO,
     CLASSES,
     DEFAULT_AUDIO_PATH,
+    DEFAULT_ESP32_URL,
     DEFAULT_MODEL_PATH,
     BASE_DIR as CORE_BASE_DIR,
+    ESP32PollingCapture,
     TRAINING_REPORTS_DIR,
+    capture_esp32_image,
+    discover_esp32,
+    get_esp32_status,
     get_evaluation_metrics_summary,
+    is_serial_source,
+    list_serial_ports,
     load_evaluation_report,
+    set_esp32_led,
 )
 
 class FreshFrameCapture:
@@ -278,65 +290,191 @@ with tab_upload:
     else:
         st.info("💡 Belum ada foto yang diunggah. Klik **'Browse files'** di atas untuk mengunggah atau memotret, atau beralih ke tab **'Uji Contoh Dataset'** untuk mencoba gambar sampel.")
 
-# Inisialisasi Riwayat Event Snapshot di session state
+    st.markdown("---")
+    st.subheader("📡 Ambil Foto & Prediksi dari ESP32-CAM (ShoeSense-CAM)")
+    if "esp32_url" not in st.session_state:
+        st.session_state.esp32_url = DEFAULT_ESP32_URL
+
+    col_esp1, col_esp2, col_esp3 = st.columns([2.0, 1.0, 1.2])
+    with col_esp1:
+        esp32_url_input = st.text_input(
+            "Alamat URL ESP32-CAM:",
+            value=st.session_state.esp32_url,
+            key="esp32_url_tab1",
+            help="Default Hotspot AP 'ShoeSense-CAM': http://192.168.4.1",
+        )
+        st.session_state.esp32_url = esp32_url_input
+    with col_esp2:
+        st.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
+        btn_discover = st.button("🔍 Cari Otomatis", use_container_width=True, key="btn_esp_discover")
+    with col_esp3:
+        st.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
+        btn_esp_capture = st.button("📸 Ambil Foto & Prediksi dari ESP32", type="primary", use_container_width=True, key="btn_esp_cap")
+
+    if btn_discover:
+        with st.spinner("Mencari ESP32-CAM (UDP 4210, 192.168.4.1, shoesense-cam.local)..."):
+            found = discover_esp32(timeout=1.5)
+        if found:
+            st.session_state.esp32_url = found["url"]
+            st.success(f"✅ Ditemukan via {found['method']}: `{found['url']}` | Status: `{found['status']}`")
+        else:
+            st.warning("⚠️ ESP32-CAM tidak ditemukan otomatis. Pastikan laptop terhubung ke Wi-Fi **ShoeSense-CAM**.")
+
+    if btn_esp_capture:
+        try:
+            with st.spinner(f"Mengambil foto dari {st.session_state.esp32_url}/capture ..."):
+                pil_esp, _ = capture_esp32_image(st.session_state.esp32_url, timeout=5.0)
+            pred_esp = predict_ensemble(pil_esp)
+            is_warn = pred_esp["label"] == "BERANTAKAN"
+            led_ok = set_esp32_led(st.session_state.esp32_url, is_warn)
+            render_prediction_card(pil_esp, "ESP32-CAM (ShoeSense)", pred_esp)
+            if led_ok:
+                st.caption(f"💡 LED ESP32: **{'ON (BERANTAKAN)' if is_warn else 'OFF (Normal)'}**")
+            else:
+                st.caption("⚠️ Foto berhasil diprediksi, namun perintah `/led` tidak merespons.")
+        except Exception as exc:
+            st.error(f"❌ Gagal mengambil foto dari `{st.session_state.esp32_url}/capture`: {exc}")
+
+# Inisialisasi Riwayat Event Snapshot & State Kamera
 if "event_snapshots" not in st.session_state:
     st.session_state.event_snapshots = []
+if "camera_active" not in st.session_state:
+    st.session_state.camera_active = False
+if "manual_trigger_now" not in st.session_state:
+    st.session_state.manual_trigger_now = False
+
+
+def _render_snapshot_history(placeholder) -> None:
+    """Merender riwayat snapshot event ke dalam placeholder agar selalu live-update."""
+    with placeholder.container():
+        if not st.session_state.event_snapshots:
+            return
+        st.markdown("---")
+        st.subheader("📸 Riwayat Capture Event")
+        st.caption("Snapshot otomatis setelah orang selesai meletakkan sandal atau evaluasi manual:")
+        snaps = st.session_state.event_snapshots[:3]
+        cols = st.columns(len(snaps))
+        for idx, snap in enumerate(snaps):
+            with cols[idx]:
+                st.image(
+                    snap["image"],
+                    caption=f"Pukul {snap['time']} ({snap.get('source', 'AUTO')})",
+                    use_container_width=True,
+                )
+                cnf_pct = snap["conf"] * 100
+                if snap["label"] == "BERANTAKAN":
+                    st.error(f"🚨 BERANTAKAN ({cnf_pct:.1f}%)")
+                elif snap["label"] == "RAPI":
+                    st.success(f"✅ RAPI ({cnf_pct:.1f}%)")
+                elif snap["label"] == "RAGU":
+                    st.warning(f"⚠️ RAGU ({cnf_pct:.1f}%)")
+                else:
+                    st.info(f"🟦 KOSONG ({cnf_pct:.1f}%)")
+
 
 # TAB 2: DETEKSI KAMERA REAL-TIME (ULTRA-RINGAN & BEBAS LAG)
 with tab_live:
     st.subheader("📹 Pemantauan Kamera Cerdas: Event-Driven Motion Settlement")
     st.markdown(
-        "Sistem tidak memboroskan pemrosesan CPU dan bandwidth jaringan. Kamera memantau area secara ringan, dan **mengevaluasi HANYA setelah mendeteksi ada orang meletakkan sandal lalu orang tersebut menjauh** (kondisi tenang stabil)."
+        "Kamera memantau zona lantai secara ringan dan **mengevaluasi otomatis setelah orang selesai meletakkan sandal lalu menjauh** (kondisi tenang stabil)."
     )
 
-    col_cfg1, col_cfg2 = st.columns([1.2, 1])
-    with col_cfg1:
-        cam_type = st.selectbox(
-            "Pilih Sumber Kamera:",
-            [
-                "Kamera Laptop / Webcam USB",
-                "Kamera HP via Wi-Fi (IP Webcam / DroidCam)",
-                "File Video Demo"
-            ],
-            index=0
-        )
-
-        if cam_type == "Kamera Laptop / Webcam USB":
-            cam_index = st.selectbox("Index Kamera:", [0, 1, 2], index=0, help="0: Kamera internal laptop, 1: Webcam USB eksternal")
-            video_input = int(cam_index)
-        elif cam_type == "Kamera HP via Wi-Fi (IP Webcam / DroidCam)":
-            video_input = st.text_input(
-                "URL Video Stream dari HP:",
-                value="",
-                placeholder="Contoh: http://10.5.6.77:4747/video (DroidCam) atau :8081/video (IP Camera)",
-                help="Buka DroidCam atau IP Camera di HP Anda, lalu ketik URL video stream di sini."
+    with st.expander("⚙️ Pengaturan Sumber & Mode Kamera", expanded=not st.session_state.camera_active):
+        col_cfg1, col_cfg2 = st.columns([1.2, 1])
+        with col_cfg1:
+            cam_type = st.selectbox(
+                "Pilih Sumber Kamera:",
+                [
+                    "Kamera Laptop / Webcam USB",
+                    "ESP32-CAM ShoeSense (Wi-Fi HTTP /capture)",
+                    "ESP32-CAM via USB Serial (COM)",
+                    "Kamera HP via Wi-Fi (IP Webcam / DroidCam)",
+                    "File Video Demo",
+                ],
+                index=0,
             )
-        else:
-            video_input = st.text_input("Path File Video (.mp4):", value="video_demo.mp4")
 
-    with col_cfg2:
-        eval_mode = st.radio(
-            "Mode Deteksi Kamera:",
-            [
-                "🎯 Cerdas: Event-Driven (Capture Otomatis Setelah Orang Menaruh Sandal)",
-                "⏱️ Kontinu: Evaluasi Berkala (Setiap 3 Detik)"
-            ],
-            index=0,
-            help="Mode Cerdas menghemat CPU dan menghilangkan lag jaringan saat streaming di HP/Laptop."
-        )
+            serial_baud = 921600
+            if cam_type == "Kamera Laptop / Webcam USB":
+                cam_index = st.selectbox(
+                    "Index Kamera:",
+                    [0, 1, 2],
+                    index=0,
+                    help="0: Kamera internal laptop, 1/2: Webcam USB eksternal",
+                )
+                video_input = int(cam_index)
+            elif cam_type == "ESP32-CAM ShoeSense (Wi-Fi HTTP /capture)":
+                video_input = st.text_input(
+                    "URL ESP32-CAM ShoeSense:",
+                    value=st.session_state.get("esp32_url", DEFAULT_ESP32_URL),
+                    key="esp32_url_live",
+                    help="Default AP ShoeSense-CAM: http://192.168.4.1",
+                )
+                st.session_state.esp32_url = video_input
+            elif cam_type == "ESP32-CAM via USB Serial (COM)":
+                detected_ports = list_serial_ports()
+                if detected_ports:
+                    port_labels = [f"{p['device']} - {p['description']}" for p in detected_ports]
+                    selected_label = st.selectbox("Pilih Port COM ESP32-CAM:", port_labels, index=0)
+                    video_input = selected_label.split(" - ")[0].strip()
+                else:
+                    video_input = st.text_input(
+                        "Port COM ESP32-CAM:",
+                        value="COM9",
+                        placeholder="Contoh: COM9",
+                    )
+                serial_baud = st.selectbox("Baud Rate Serial:", [921600, 460800, 115200], index=0)
+            elif cam_type == "Kamera HP via Wi-Fi (IP Webcam / DroidCam)":
+                video_input = st.text_input(
+                    "URL Video Stream dari HP:",
+                    value="",
+                    placeholder="Contoh: http://192.168.1.5:4747/video atau :8080/video",
+                    help="Buka DroidCam (:4747/video) atau IP Webcam (:8080/video) di HP pada jaringan Wi-Fi yang sama.",
+                )
+            else:
+                video_input = st.text_input("Path File Video (.mp4):", value="video_demo.mp4")
 
-    # Kontrol Kamera
-    col_btn_start, col_btn_stop = st.columns([1, 1])
-    with col_btn_start:
-        start_camera = st.button("▶️ Mulai Pemantauan Kamera", type="primary", use_container_width=True)
-    with col_btn_stop:
-        stop_camera = st.button("⏹️ Hentikan Kamera", use_container_width=True)
+        with col_cfg2:
+            eval_mode = st.radio(
+                "Mode Deteksi Kamera:",
+                [
+                    "🎯 Cerdas: Event-Driven (Capture Setelah Orang Menaruh Sandal)",
+                    "⏱️ Kontinu: Evaluasi Berkala (Setiap 3 Detik)",
+                ],
+                index=0,
+                help="Mode Cerdas menghemat CPU dan menghilangkan lag jaringan saat streaming.",
+            )
 
-    if "camera_active" not in st.session_state:
-        st.session_state.camera_active = False
+    # Bar Kontrol Utama & Opsi Tampilan Kamera
+    col_b1, col_b2, col_b3, col_b4 = st.columns([1.1, 1.1, 1.1, 0.9])
+    with col_b1:
+        start_camera = st.button("▶️ Mulai Kamera", type="primary", use_container_width=True, disabled=st.session_state.camera_active)
+    with col_b2:
+        stop_camera = st.button("⏹️ Hentikan Kamera", use_container_width=True, disabled=not st.session_state.camera_active)
+    with col_b3:
+        manual_snap_btn = st.button("📸 Evaluasi Sekarang", use_container_width=True, disabled=not st.session_state.camera_active)
+    with col_b4:
+        clear_hist_btn = st.button("🗑️ Reset Riwayat", use_container_width=True, disabled=not st.session_state.event_snapshots)
+
+    col_opt1, col_opt2, col_opt3 = st.columns(3)
+    with col_opt1:
+        enable_audio = st.checkbox("🔊 Audio Peringatan", value=True)
+    with col_opt2:
+        show_roi_box = st.checkbox("📐 Tampilkan Zona Lantai (ROI)", value=True)
+    with col_opt3:
+        mirror_cam = st.checkbox("🪞 Mirror Kamera", value=False)
+
+    if clear_hist_btn:
+        st.session_state.event_snapshots = []
+        st.rerun()
 
     if stop_camera:
         st.session_state.camera_active = False
+        st.session_state.manual_trigger_now = False
+        st.rerun()
+
+    if manual_snap_btn and st.session_state.camera_active:
+        st.session_state.manual_trigger_now = True
 
     if start_camera:
         if cam_type == "Kamera HP via Wi-Fi (IP Webcam / DroidCam)" and not str(video_input).strip():
@@ -344,29 +482,43 @@ with tab_live:
             st.session_state.camera_active = False
         else:
             st.session_state.camera_active = True
+            st.rerun()
+
+    history_placeholder = st.empty()
 
     if st.session_state.camera_active:
-        cap = FreshFrameCapture(video_input)
+        is_esp32_http = cam_type == "ESP32-CAM ShoeSense (Wi-Fi HTTP /capture)"
+        if is_esp32_http:
+            cap = ESP32PollingCapture(str(video_input), interval_sec=0.25)
+        elif cam_type == "ESP32-CAM via USB Serial (COM)" or is_serial_source(video_input):
+            cap = SerialCameraCapture(str(video_input), baudrate=serial_baud)
+        else:
+            cap = FreshFrameCapture(video_input)
         if not cap.isOpened():
-            st.error(f"❌ Tidak dapat membuka sumber kamera `{video_input}`. Pastikan webcam terpasang atau URL stream HP aktif.")
+            st.error(
+                f"❌ Tidak dapat membuka sumber kamera `{video_input}`. "
+                "Pastikan webcam terpasang, tidak dipakai aplikasi lain, atau URL stream HP aktif."
+            )
             st.session_state.camera_active = False
         else:
-            st.info("💡 Kamera aktif. Untuk menghentikan, klik tombol **'⏹️ Hentikan Kamera'** di atas.")
-
-            col_feed, col_telemetry = st.columns([1.8, 1.2])
+            col_feed, col_telemetry = st.columns([1.75, 1.25])
             with col_feed:
                 feed_placeholder = st.empty()
             with col_telemetry:
+                telemetry_motion = st.empty()
                 telemetry_status = st.empty()
                 telemetry_details = st.empty()
 
             prev_t = time.time()
             fps_live = 0.0
             watcher = MotionSettlementWatcher(settle_sec=1.8, motion_thresh=0.025, cooldown_sec=10.0)
-            
+
             last_pred = None
             last_continuous_eval_time = 0.0
             last_feed_send_time = 0.0
+            last_telemetry_time = 0.0
+
+            _render_snapshot_history(history_placeholder)
 
             try:
                 while st.session_state.camera_active:
@@ -375,179 +527,187 @@ with tab_live:
                         time.sleep(0.02)
                         continue
 
+                    if mirror_cam:
+                        frame = cv2.flip(frame, 1)
+
                     curr_t = time.time()
                     fps_live = 0.9 * fps_live + 0.1 * (1.0 / max(curr_t - prev_t, 1e-5))
                     prev_t = curr_t
 
                     h_f, w_f = frame.shape[:2]
-                    annotated_frame = frame.copy()
-
-                    # Batas panduan zona lantai
-                    roi_y = int(h_f * FLOOR_ROI_TOP_RATIO)
-                    cv2.rectangle(annotated_frame, (5, roi_y), (w_f - 5, h_f - 5), (255, 180, 0), 1)
-
                     banner_color = (180, 180, 40)
-                    status_title = "STANDBY: MEMANTAU AREA"
+                    status_title = "STANDBY | MEMANTAU AREA"
                     status_sub = "Memantau area..."
+                    progress_val = None
+                    m_score = 0.0
+                    state = "STANDBY"
 
                     is_event_mode = "Event-Driven" in eval_mode
+                    manual_now = st.session_state.get("manual_trigger_now", False)
+                    if manual_now:
+                        st.session_state.manual_trigger_now = False
 
                     if is_event_mode:
                         state, triggered, m_score = watcher.update(frame)
 
                         if state == "STANDBY":
                             banner_color = (180, 180, 40)
-                            status_title = "STANDBY: MEMANTAU AREA"
-                            status_sub = f"Menunggu orang datang | Gerakan: {m_score*100:.1f}%"
+                            status_title = "STANDBY | MEMANTAU AREA"
+                            status_sub = f"Gerakan: {m_score*100:.1f}% | Menunggu aktivitas"
+                            progress_val = min(1.0, m_score / max(watcher.motion_thresh * 2.0, 1e-4))
                         elif state == "PERSON_MOVING":
                             banner_color = (0, 165, 255)
-                            status_title = "🚶 AKTIVITAS TERDETEKSI"
-                            status_sub = "Seseorang sedang meletakkan sandal... Menunggu selesai"
+                            status_title = "AKTIVITAS TERDETEKSI"
+                            status_sub = f"Gerakan: {m_score*100:.1f}% | Menunggu orang selesai..."
+                            progress_val = min(1.0, m_score / 0.15)
                         elif state == "SETTLING":
-                            banner_color = (255, 140, 0)
-                            rem_s = max(0.0, watcher.settle_sec - (curr_t - watcher.last_motion_time))
-                            status_title = f"⏳ ORANG SELESAI ({rem_s:.1f}s)"
-                            status_sub = "Menunggu kondisi stabil sebelum capture snapshot..."
+                            elapsed_s = curr_t - watcher.last_motion_time
+                            rem_s = max(0.0, watcher.settle_sec - elapsed_s)
+                            banner_color = (0, 140, 255)
+                            status_title = f"MENUNGGU STABIL ({rem_s:.1f}s)"
+                            status_sub = "Menunggu kondisi tenang sebelum snapshot..."
+                            progress_val = min(1.0, elapsed_s / max(watcher.settle_sec, 1e-4))
                         elif state == "COOLDOWN":
-                            rem_cd = int(max(0.0, watcher.cooldown_sec - (curr_t - watcher.last_trigger_time)))
-                            banner_color = (120, 120, 120)
-                            status_title = f"⏱️ COOLDOWN ({rem_cd}s)"
+                            elapsed_cd = curr_t - watcher.last_trigger_time
+                            rem_cd = int(max(0.0, watcher.cooldown_sec - elapsed_cd))
+                            banner_color = (120, 125, 135)
+                            status_title = f"COOLDOWN ({rem_cd}s)"
                             status_sub = "Memantau kondisi tetap | Alarm dijeda"
+                            progress_val = max(0.0, 1.0 - (elapsed_cd / max(watcher.cooldown_sec, 1e-4)))
 
-                        if triggered:
-                            status_title = "📸 SNAPSHOT CAPTURE!"
-                            status_sub = "Mengevaluasi kerapian dengan Ensemble AI..."
-                            banner_color = (200, 0, 200)
+                        if triggered or manual_now:
+                            src_tag = "MANUAL" if manual_now else "AUTO"
+                            status_title = "SNAPSHOT | EVALUASI AI"
+                            status_sub = "Mengevaluasi kerapian dengan model..."
+                            banner_color = (200, 60, 200)
+                            progress_val = 1.0
 
-                            # Evaluasi Ensemble pada snapshot jernih
                             pred = predict_ensemble(frame)
                             last_pred = pred
 
-                            # Simpan ke riwayat log
                             snap_record = {
                                 "time": time.strftime("%H:%M:%S"),
+                                "source": src_tag,
                                 "label": pred["label"],
                                 "conf": pred["confidence"],
                                 "probs": pred["probs"],
-                                "image": cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                                "image": cv2.cvtColor(frame, cv2.COLOR_BGR2RGB),
                             }
                             st.session_state.event_snapshots.insert(0, snap_record)
                             if len(st.session_state.event_snapshots) > 10:
                                 st.session_state.event_snapshots.pop()
+                            _render_snapshot_history(history_placeholder)
 
-                            if pred["label"] == "BERANTAKAN":
+                            if enable_audio and pred["label"] == "BERANTAKAN":
                                 play_alert_sound()
-
+                            if is_esp32_http:
+                                set_esp32_led(str(video_input), pred["label"] == "BERANTAKAN")
                     else:
-                        if curr_t - last_continuous_eval_time >= 3.0:
+                        if manual_now or (curr_t - last_continuous_eval_time >= 3.0):
                             last_continuous_eval_time = curr_t
                             pred = predict_ensemble(frame)
                             last_pred = pred
-                            if pred["label"] == "BERANTAKAN":
+                            if manual_now:
+                                snap_record = {
+                                    "time": time.strftime("%H:%M:%S"),
+                                    "source": "MANUAL",
+                                    "label": pred["label"],
+                                    "conf": pred["confidence"],
+                                    "probs": pred["probs"],
+                                    "image": cv2.cvtColor(frame, cv2.COLOR_BGR2RGB),
+                                }
+                                st.session_state.event_snapshots.insert(0, snap_record)
+                                if len(st.session_state.event_snapshots) > 10:
+                                    st.session_state.event_snapshots.pop()
+                                _render_snapshot_history(history_placeholder)
+                            if enable_audio and pred["label"] == "BERANTAKAN":
                                 play_alert_sound()
+                            if is_esp32_http:
+                                set_esp32_led(str(video_input), pred["label"] == "BERANTAKAN")
 
                         if last_pred:
                             lbl = last_pred["label"]
                             cnf = last_pred["confidence"] * 100
-                            banner_color = (0, 0, 220) if lbl == "BERANTAKAN" else ((0, 200, 0) if lbl == "RAPI" else (220, 140, 20))
+                            banner_color = (
+                                (0, 0, 220)
+                                if lbl == "BERANTAKAN"
+                                else ((0, 185, 65) if lbl == "RAPI" else ((0, 145, 225) if lbl == "RAGU" else (210, 135, 20)))
+                            )
                             status_title = f"STATUS: {lbl} ({cnf:.1f}%)"
                             status_sub = "Mode Evaluasi Berkala (3.0s)"
                         else:
-                            banner_color = (100, 100, 100)
+                            banner_color = (100, 105, 115)
                             status_title = "MEMULAI EVALUASI..."
                             status_sub = "Mengambil frame pertama..."
 
-                    # Gambar Banner Status pada Frame Video
-                    overlay = annotated_frame.copy()
-                    cv2.rectangle(overlay, (0, 0), (w_f, 75), banner_color, -1)
-                    cv2.addWeighted(overlay, 0.75, annotated_frame, 0.25, 0, annotated_frame)
-
-                    cv2.putText(
-                        annotated_frame,
-                        status_title,
-                        (15, 32),
-                        cv2.FONT_HERSHEY_DUPLEX,
-                        0.85,
-                        (255, 255, 255),
-                        2,
-                        cv2.LINE_AA
-                    )
-                    cv2.putText(
-                        annotated_frame,
-                        f"{status_sub} | FPS: {fps_live:.1f}",
-                        (15, 62),
-                        cv2.FONT_HERSHEY_SIMPLEX,
-                        0.55,
-                        (255, 255, 255),
-                        1,
-                        cv2.LINE_AA
+                    # Render HUD kamera yang bersih tanpa emoji
+                    annotated_frame = draw_camera_hud(
+                        frame,
+                        status_title=status_title,
+                        status_sub=status_sub,
+                        accent_color=banner_color,
+                        fps=fps_live,
+                        progress=progress_val,
+                        roi_top_ratio=FLOOR_ROI_TOP_RATIO,
+                        show_roi=show_roi_box,
+                        muted=not enable_audio,
                     )
 
-                    # OPTIMASI JARINGAN & STREAMING WEBSOCKET:
-                    # 1. Batasi pengiriman frame ke browser maksimal 12 FPS (tidak membanjiri socket)
-                    # 2. Kompresi JPEG kualitas 65 (memangkas payload dari 900 KB menjadi ~25 KB)
-                    if curr_t - last_feed_send_time >= 0.08:
+                    # Pengiriman frame ke browser (~15 FPS, max lebar 640px, JPEG 75)
+                    if curr_t - last_feed_send_time >= 0.065:
                         last_feed_send_time = curr_t
-                        
-                        # Resize display preview (max lebar 480px)
-                        disp_w = 480
+                        disp_w = min(640, w_f)
                         scale_disp = disp_w / float(w_f)
                         disp_h = int(h_f * scale_disp)
                         disp_frame = cv2.resize(annotated_frame, (disp_w, disp_h), interpolation=cv2.INTER_LINEAR)
-                        
-                        # Kompresi JPEG ultra-efisien untuk transmisi web
+
                         try:
-                            _, jpg_buf = cv2.imencode('.jpg', disp_frame, [cv2.IMWRITE_JPEG_QUALITY, 65])
+                            _, jpg_buf = cv2.imencode(".jpg", disp_frame, [cv2.IMWRITE_JPEG_QUALITY, 75])
                             feed_placeholder.image(jpg_buf.tobytes(), output_format="JPEG", use_container_width=True)
                         except Exception:
-                            # Fallback menggunakan numpy RGB
-                            feed_placeholder.image(cv2.cvtColor(disp_frame, cv2.COLOR_BGR2RGB), output_format="JPEG", use_container_width=True)
+                            feed_placeholder.image(cv2.cvtColor(disp_frame, cv2.COLOR_BGR2RGB), use_container_width=True)
 
-                    # Update Panel Telemetri
-                    if last_pred:
-                        lbl = last_pred["label"]
-                        cnf = last_pred["confidence"] * 100
-                        with telemetry_status.container():
-                            st.markdown("#### 📊 Hasil Evaluasi Terakhir")
-                            if lbl == "BERANTAKAN":
-                                st.error(f"🚨 **BERANTAKAN** ({cnf:.1f}%)")
-                            elif lbl == "RAPI":
-                                st.success(f"✅ **RAPI** ({cnf:.1f}%)")
-                            elif lbl == "RAGU":
-                                st.warning(f"⚠️ **RAGU-RAGU** ({cnf:.1f}%)")
+                    # Update Panel Telemetri (~5 Hz agar ringan)
+                    if curr_t - last_telemetry_time >= 0.2:
+                        last_telemetry_time = curr_t
+                        with telemetry_motion.container():
+                            st.markdown("#### 📡 Status Pemantauan")
+                            if is_event_mode:
+                                st.caption(f"State: **{state}** | Gerakan: **{m_score*100:.1f}%**")
+                                st.progress(min(1.0, m_score / 0.15))
                             else:
-                                st.info(f"🟦 **KOSONG / STANDBY** ({cnf:.1f}%)")
+                                st.caption(f"Mode: **Kontinu (3.0s)** | FPS: **{fps_live:.1f}**")
 
-                        with telemetry_details.container():
-                            st.markdown("**Konsensus Ensemble:**")
-                            for c_name, p_val in sorted(last_pred["probs"].items(), key=lambda x: x[1], reverse=True):
-                                st.write(f"- **{c_name}**: {p_val*100:.1f}%")
-                                st.progress(float(p_val))
-                    else:
-                        with telemetry_status.container():
-                            st.info("Kamera memantau area. Menunggu aktivitas orang menaruh sandal...")
+                        if last_pred:
+                            lbl = last_pred["label"]
+                            cnf = last_pred["confidence"] * 100
+                            with telemetry_status.container():
+                                st.markdown("#### 📊 Hasil Evaluasi Terakhir")
+                                if lbl == "BERANTAKAN":
+                                    st.error(f"🚨 **BERANTAKAN** ({cnf:.1f}%)")
+                                elif lbl == "RAPI":
+                                    st.success(f"✅ **RAPI** ({cnf:.1f}%)")
+                                elif lbl == "RAGU":
+                                    st.warning(f"⚠️ **RAGU-RAGU** ({cnf:.1f}%)")
+                                else:
+                                    st.info(f"🟦 **KOSONG / STANDBY** ({cnf:.1f}%)")
+
+                            with telemetry_details.container():
+                                st.markdown("**Probabilitas Kelas:**")
+                                for c_name, p_val in sorted(last_pred["probs"].items(), key=lambda x: x[1], reverse=True):
+                                    st.write(f"- **{c_name}**: {p_val*100:.1f}%")
+                                    st.progress(float(p_val))
+                        else:
+                            with telemetry_status.container():
+                                st.info("Menunggu snapshot pertama untuk evaluasi AI...")
 
                     time.sleep(0.015)
 
             finally:
                 cap.release()
-
-    # Riwayat Log Snapshot Event
-    if st.session_state.event_snapshots:
-        st.markdown("---")
-        st.subheader("📸 Riwayat Capture Event (Setelah Orang Menaruh Sandal)")
-        st.write("Daftar snapshot foto otomatis yang diambil tepat setelah seseorang selesai meletakkan sandal:")
-        
-        cols = st.columns(min(len(st.session_state.event_snapshots), 3))
-        for idx, snap in enumerate(st.session_state.event_snapshots[:3]):
-            with cols[idx]:
-                st.image(snap["image"], caption=f"Pukul {snap['time']} - {snap['label']} ({snap['conf']*100:.1f}%)", use_container_width=True)
-                if snap["label"] == "BERANTAKAN":
-                    st.error(f"🚨 Berantakan ({snap['conf']*100:.1f}%)")
-                elif snap["label"] == "RAPI":
-                    st.success(f"✅ Rapi ({snap['conf']*100:.1f}%)")
-                else:
-                    st.info(f"🟦 Kosong ({snap['conf']*100:.1f}%)")
+    else:
+        st.info("💡 Kamera belum aktif. Atur sumber kamera di atas lalu klik **'▶️ Mulai Kamera'**.")
+        _render_snapshot_history(history_placeholder)
 
 # TAB 3: UJI CONTOH DARI DATASET TEST / VALIDASI
 with tab_samples:

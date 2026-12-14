@@ -11,3 +11,4 @@ seaborn==0.13.2
 pandas==2.3.3
 torch==2.8.0+cpu
 torchvision==0.23.0+cpu
+pyserial>=3.5

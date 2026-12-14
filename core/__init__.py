@@ -28,6 +28,7 @@ from core.config import (
     TRAINING_REPORTS_DIR,
     USE_LETTERBOX_PREPROCESSING,
 )
+from core.camera_ui import draw_camera_hud, draw_roi_zone
 from core.inference import (
     draw_detection_overlay,
     letterbox_to_square,
@@ -36,10 +37,24 @@ from core.inference import (
     predict_single,
 )
 from core.motion import DetectorState, MotionSettlementWatcher
+from core.esp32_client import (
+    DEFAULT_ESP32_URL,
+    ESP32PollingCapture,
+    capture_esp32_image,
+    discover_esp32,
+    get_esp32_status,
+    normalize_esp32_url,
+    set_esp32_led,
+)
 from core.report import (
     get_evaluation_metrics_summary,
     get_training_artifacts_dir,
     load_evaluation_report,
+)
+from core.serial_camera import (
+    SerialCameraCapture,
+    is_serial_source,
+    list_serial_ports,
 )
 
 __all__ = [
@@ -50,7 +65,14 @@ __all__ = [
     "CONFIDENCE_UNCERTAIN_LABEL",
     "DATASET_DIR",
     "DEFAULT_AUDIO_PATH",
+    "DEFAULT_ESP32_URL",
     "DEFAULT_MODEL_PATH",
+    "ESP32PollingCapture",
+    "capture_esp32_image",
+    "discover_esp32",
+    "get_esp32_status",
+    "normalize_esp32_url",
+    "set_esp32_led",
     "DEFAULT_STREAMLIT_HOST",
     "DEFAULT_STREAMLIT_PORT",
     "DetectorState",
@@ -69,10 +91,15 @@ __all__ = [
     "TEMPORAL_VOTING_WINDOW",
     "TRAINING_REPORTS_DIR",
     "USE_LETTERBOX_PREPROCESSING",
+    "SerialCameraCapture",
+    "draw_camera_hud",
     "draw_detection_overlay",
+    "draw_roi_zone",
     "get_evaluation_metrics_summary",
     "get_training_artifacts_dir",
+    "is_serial_source",
     "letterbox_to_square",
+    "list_serial_ports",
     "load_evaluation_report",
     "load_model",
     "predict_ensemble",
